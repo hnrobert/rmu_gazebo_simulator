@@ -45,11 +45,13 @@ from ros_handler import (
     publish_gimbal_cmd_msg,
     publish_shoot_cmd_msg,
 )
-from sensor_msgs.msg import Image
+from sensor_msgs.msg import Image, JointState
+from std_msgs.msg import Bool  # 【新增】用于自瞄激活话题
 from vision_interfaces.msg import AutoAim
 
 from rmoss_interfaces.msg import (
     ChassisCmd,
+    Gimbal,
     GimbalCmd,
     RfidStatus,
     RfidStatusArray,
@@ -133,6 +135,11 @@ class RobotSocketHandler(Namespace):
         self.shoot_cmd_pub = node.create_publisher(
             ShootCmd, "/%s/robot_base/shoot_cmd" % (robot_name), 10
         )
+        # 【新增】自瞄激活发布器 - 用于步兵右键激活功能
+        self.auto_aim_activate_pub = node.create_publisher(
+            Bool, "/%s/auto_aim_activate" % (robot_name), 10
+        )
+        self.last_auto_aim_state = False  # 缓存上次状态，避免重复发布
         # ==========================================
         #   subs
         # ==========================================
@@ -150,6 +157,24 @@ class RobotSocketHandler(Namespace):
             self.auto_aim_callback,
             qos_profile,
         )
+        # Subscribe to gimbal state to get actual gimbal angles
+        self.gimbal_state_sub = node.create_subscription(
+            Gimbal,
+            "/%s/robot_base/gimbal_state" % (robot_name),
+            self.gimbal_state_callback,
+            10,
+        )
+        self.actual_gimbal_yaw = 0.0  # Actual gimbal yaw from sensor (continuous)
+        
+        # Subscribe to joint states to get gimbal_yaw_odom_joint angle
+        # This is needed to convert aim_yaw from gimbal_pitch_odom frame to world frame
+        self.joint_state_sub = node.create_subscription(
+            JointState,
+            "/%s/joint_states" % (robot_name),
+            self.joint_state_callback,
+            10,
+        )
+        self.gimbal_yaw_odom_joint = 0.0  # Rotation of gimbal_pitch_odom relative to world
 
     def rfid_status_callback(self, message):
         for status in message.robot_rfid_status:
@@ -165,6 +190,27 @@ class RobotSocketHandler(Namespace):
 
     def auto_aim_callback(self, message):
         self.auto_aim_cmd = message
+
+    def gimbal_state_callback(self, message):
+        old_yaw = self.actual_gimbal_yaw
+        self.actual_gimbal_yaw = message.yaw
+        # DEBUG: Print when value changes significantly
+        if abs(message.yaw - old_yaw) > 0.1:
+            import math
+            print(f"[GIMBAL_STATE] actual_yaw: {math.degrees(old_yaw):.1f}° -> {math.degrees(message.yaw):.1f}°")
+
+    def joint_state_callback(self, message):
+        # Find gimbal_yaw_odom_joint in joint states
+        try:
+            idx = message.name.index('gimbal_yaw_odom_joint')
+            new_val = message.position[idx]
+            # DEBUG: Print when value changes significantly
+            if abs(new_val - self.gimbal_yaw_odom_joint) > 0.1:
+                import math
+                print(f"[JOINT_STATE] odom_joint: {math.degrees(self.gimbal_yaw_odom_joint):.1f}° -> {math.degrees(new_val):.1f}°")
+            self.gimbal_yaw_odom_joint = new_val
+        except ValueError:
+            pass  # Joint not found in this message
 
     def on_exchange(self, message):
         ammo_request = message.get("ammo_request", 0)
@@ -215,6 +261,15 @@ class RobotSocketHandler(Namespace):
             shoot = True
         if message["autoAim"]:
             autoAim = True
+        
+        # 【新增】发布自瞄激活状态（仅当状态变化时发布）
+        if autoAim != self.last_auto_aim_state:
+            activate_msg = Bool()
+            activate_msg.data = autoAim
+            self.auto_aim_activate_pub.publish(activate_msg)
+            self.last_auto_aim_state = autoAim
+            print(f"[AUTO_AIM_ACTIVATE] 发布激活状态: {autoAim}")
+        
         if message["o"]:
             if self.rfid_status.supplier_area_is_triggered is True:
                 self.supply_active = True
@@ -243,22 +298,52 @@ class RobotSocketHandler(Namespace):
         # ==========================================
         # print("self.gimbal_yaw: ",self.gimbal_yaw)
         if autoAim and self.auto_aim_cmd.tracking:
-            # self.gimbal_pitch = max(self.auto_aim_cmd.aim_pitch, self.pitch_lower_bound)
-            # if self.auto_aim_cmd.aim_pitch < self.pitch_lower_bound:
-            #     self.gimbal_pitch = self.pitch_lower_bound
-            # elif self.auto_aim_cmd.aim_pitch > self.pitch_upper_bound:
-            #     self.gimbal_pitch = self.pitch_upper_bound
-            # else:
-            #     self.gimbal_pitch = self.auto_aim_cmd.aim_pitch
-            # shoot = False
-            # print("auto_aim holsding")
-            movement_pitch = 0.0625 * self.auto_aim_cmd.aim_pitch
-            movement_yaw = 0.0625 * self.auto_aim_cmd.aim_yaw
+            # Auto-aim mode: aim_pitch and aim_yaw from projectile_motion
+            #
+            # 【坐标系分析 - 修复版】
+            # 
+            # 修改后的 projectile_motion：
+            #   1. target 消息在 odom 坐标系（固定，不随云台旋转）
+            #   2. 目标位置被完整转换到 gimbal_pitch 坐标系（包括旋转）
+            #   3. aim_yaw = atan2(y, x) 是目标相对于云台当前方向的角度
+            #
+            # 这意味着：
+            #   - 当云台对准目标时，aim_yaw ≈ 0
+            #   - aim_yaw 是需要调整的角度误差
+            #
+            # gimbal_controller 期望：相对于底盘的目标角度
+            # 计算公式：target_yaw = actual_gimbal_yaw + aim_yaw
+            
+            import math
+            
+            # Set pitch directly (with limits)
+            self.gimbal_pitch = max(min(self.auto_aim_cmd.aim_pitch, self.pitch_upper_bound), self.pitch_lower_bound)
+            
+            # aim_yaw 是目标相对于云台当前方向的角度误差
+            aim_yaw_error = self.auto_aim_cmd.aim_yaw
+            
+            # 目标云台角度 = 当前云台角度 + 角度误差
+            target_yaw = self.actual_gimbal_yaw + aim_yaw_error
+            
+            # DEBUG: Print detailed info
+            print(f"[AUTO_AIM] aim_error={math.degrees(aim_yaw_error):.1f}°, "
+                  f"actual_gimbal={math.degrees(self.actual_gimbal_yaw):.1f}°, "
+                  f"target={math.degrees(target_yaw):.1f}°, "
+                  f"pitch={math.degrees(self.gimbal_pitch):.1f}°")
+            
+            # Use the target as gimbal command
+            self.gimbal_yaw = target_yaw
+            
             if self.auto_aim_cmd.fire:
                 shoot = True
+            # Set movement to 0 since we're using auto-aim control
+            movement_pitch = 0
+            movement_yaw = 0
         elif autoAim and not self.auto_aim_cmd.tracking:
             movement_pitch = 0
             movement_yaw = 0
+            # Sync gimbal_yaw with actual when not tracking to avoid jumps
+            self.gimbal_yaw = self.actual_gimbal_yaw
             # print("auto_aim holding but not tracking")
         else:
             if movement_pitch <= 0:

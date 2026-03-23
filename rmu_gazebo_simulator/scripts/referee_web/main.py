@@ -19,6 +19,7 @@
 #    flask
 # ==========================================
 import logging
+import os
 import sys
 import threading
 import time
@@ -34,6 +35,10 @@ from flask_cors import CORS
 from flask_socketio import Namespace, SocketIO, emit
 
 from rmoss_interfaces.msg import RefereeCmd, RobotStatus
+
+# Import referee system logic so main.py is self-contained
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
+from referee_system.simple_competition_1v1 import SimpleRefereeSystem
 
 # ==========================================
 #    robot list
@@ -187,7 +192,8 @@ def send_refere_info_callback(robot_name):
 #    信息发送线程
 # ==========================================
 def ros_info_thread(node):
-    global BLUE_HP, RED_HP, ATTACK_INFO
+    # Start the built-in referee system so robot_status is always published
+    referee_system = SimpleRefereeSystem(node)
     for robot_name in robot_names:
         node.create_subscription(
             RobotStatus,

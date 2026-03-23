@@ -194,6 +194,7 @@ class SimpleRefereeSystem:
         self.robots["blue_standard_robot1"] = StandardRobot(
             node=node, robot_name="blue_standard_robot1"
         )
+
         self.timer_cb = node.create_timer(0.5, self.timer_cb)
         self.attack_info_sub  # prevent unused variable warning
         self.timer_cb  # prevent unused variable warning
